@@ -52,12 +52,47 @@ fn a_fraction_bar_separates_its_parts() {
         bar.y
     );
     assert!(bar.height > 0.0, "invisible bar");
+    // TeX's `\\nulldelimiterspace`, 0.12em of the base size, on each side of the bar.
+    let pad = 0.12 * 40.0;
     assert!(
-        (bar.width - s.width).abs() < 0.01,
-        "bar {} does not span the fraction {}",
-        bar.width,
+        (bar.x - pad).abs() < 0.01 && (bar.x + bar.width + pad - s.width).abs() < 0.01,
+        "bar {}..{} is not {pad} inside the fraction's width {}",
+        bar.x,
+        bar.x + bar.width,
         s.width
     );
+}
+
+/// `x^{\\frac{\\pi}{2}}`: the bar must not touch the base, and the side space does not shrink with
+/// the script.
+#[test]
+fn a_fraction_in_a_superscript_stands_clear_of_its_base() {
+    let s = scene("x^{\\frac{\\pi}{2}}");
+    let bar = s.rules.first().copied().expect("one rule");
+    let base = scene("x^{2}");
+    let script_x = glyphs(&base).get(1).copied().expect("superscript").x;
+    let pad = 0.12 * 40.0;
+    assert!(
+        (bar.x - script_x - pad).abs() < 0.01,
+        "bar starts {} past where the superscript starts, not {pad}",
+        bar.x - script_x
+    );
+    // The parts are a step smaller than the script, and the denominator stays above the baseline.
+    let g = glyphs(&s);
+    let (num, den) = (
+        g.get(1).copied().expect("num"),
+        g.get(2).copied().expect("den"),
+    );
+    assert!(num.size < 0.7 * 40.0 - 0.01 && (num.size - den.size).abs() < 0.01);
+    assert!(den.y < 0.0, "denominator baseline {} is not raised", den.y);
+
+    // `\\binom` has real delimiters, so it gets no null ones.
+    let binom = scene("\\binom{n}{k}");
+    let first = glyphs(&binom)
+        .iter()
+        .map(|g| g.x)
+        .fold(f32::INFINITY, f32::min);
+    assert!(first.abs() < 0.01, "binomial starts at {first}");
 }
 
 #[test]

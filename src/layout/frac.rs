@@ -1,12 +1,16 @@
 //! Fractions, including barless ones (`\binom`).
 
 use crate::ast::{Alphabet, Expr, FracStyle};
+use crate::attrs::NodeId;
 use crate::class::AtomClass;
 use crate::error::Error;
 use crate::scene::Rule;
 use crate::style::MathStyle;
 
-use super::{Ctx, Frag, expr_frag};
+use super::{Ctx, Frag, Spacer, expr_frag};
+
+/// LaTeX's `\nulldelimiterspace`, 1.2pt, in ems of a 10pt base.
+const NULL_DELIMITER_SPACE: f32 = 0.12;
 
 pub(crate) fn layout(
     ctx: &mut Ctx<'_, '_>,
@@ -93,18 +97,37 @@ pub(crate) fn layout(
         shift_down += gap_den_min - gap;
     }
 
+    // TeX sets a fraction between two null delimiters, each `\nulldelimiterspace` wide: 1.2pt in
+    // LaTeX at every style, so it follows the base size. `\binom` has real delimiters instead.
+    let pad = if bar {
+        NULL_DELIMITER_SPACE * ctx.font_size
+    } else {
+        0.0
+    };
     let width = num.width.max(den.width);
-    let num_dx = (width - num.width) / 2.0;
-    let den_dx = (width - den.width) / 2.0;
+    let num_dx = pad + (width - num.width) / 2.0;
+    let den_dx = pad + (width - den.width) / 2.0;
 
     let mut out = Frag::empty(AtomClass::Inner);
     out.place(&mut ctx.items, num, num_dx, -shift_up);
     out.place(&mut ctx.items, den, den_dx, shift_down);
     if thickness > 0.0 {
         // `Rule::y` is the top edge, y-down.
-        out.add_rule(&mut ctx.items, Rule::new(0.0, -bar_top, width, thickness));
+        out.add_rule(&mut ctx.items, Rule::new(pad, -bar_top, width, thickness));
     }
-    out.width = width;
+    if pad > 0.0 {
+        // No ink there, so the node's box would stop at the bar without these.
+        for x in [0.0, pad + width] {
+            let spacer = ctx.items.push_spacer(Spacer {
+                x,
+                y: 0.0,
+                width: pad,
+                node: NodeId::NONE,
+            });
+            out.spacers = out.spacers.union(spacer);
+        }
+    }
+    out.width = width + 2.0 * pad;
     out.single = None;
     Ok(out)
 }
