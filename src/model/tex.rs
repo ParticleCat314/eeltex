@@ -522,6 +522,15 @@ impl Writer<'_> {
                 self.expr(cell);
             }
         }
+        // The parser reads a closing `\\` as no row at all and drops the blank row it leaves, so
+        // a last row that is blank needs a break of its own to be read back.
+        if rows.len() > 1
+            && rows
+                .last()
+                .is_some_and(|row| row.iter().all(Expr::is_blank))
+        {
+            self.raw(" \\\\");
+        }
         self.raw(" ");
         self.cmd("end");
         self.braced(name);

@@ -162,6 +162,39 @@ fn the_corpus_round_trips() {
     }
 }
 
+/// The parser drops one trailing `\\\\`, so a matrix whose last row is empty has to be written
+/// with two.
+#[test]
+fn a_trailing_empty_matrix_row_survives() {
+    for src in [
+        r"\begin{matrix} a \\ \\ \end{matrix}",
+        r"\begin{pmatrix} a & b \\ & \\ \end{pmatrix}",
+        r"\begin{matrix} a \\ \\ \\ \end{matrix}",
+        r"\begin{array}{cc} a & b \\ & \\ \end{array}",
+        r"\begin{matrix} \\ \\ \end{matrix}",
+    ] {
+        let Ok(eeltex::Expr::Env(_, rows)) = parse(src) else {
+            panic!("{src:?} is not an environment");
+        };
+        assert!(
+            rows.len() > 1 && rows.last().is_some_and(|row| !row.is_empty()),
+            "{src:?} parsed without its empty last row"
+        );
+        round_trip(src);
+        let once = to_tex(&parse(src).unwrap());
+        assert_eq!(
+            once,
+            to_tex(&parse(&once).unwrap()),
+            "{src:?} is not stable"
+        );
+    }
+    // One row is never dropped, so it takes no extra break.
+    assert_eq!(
+        to_tex(&parse(r"\begin{matrix} \end{matrix}").unwrap()),
+        r"\begin{matrix} \end{matrix}"
+    );
+}
+
 #[test]
 fn writing_is_stable_under_repetition() {
     for src in corpus() {

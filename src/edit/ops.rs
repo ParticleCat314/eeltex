@@ -1793,7 +1793,11 @@ mod tests {
             1,
         ));
         editor.apply(Command::NewRow);
-        assert_eq!(editor.tex(), r"\begin{pmatrix}a & b \\  &  \end{pmatrix}");
+        // The second break keeps the empty row when the text is read back.
+        assert_eq!(
+            editor.tex(),
+            r"\begin{pmatrix}a & b \\  &  \\ \end{pmatrix}"
+        );
         editor.apply(Command::Backspace);
         assert_eq!(editor.tex(), r"\begin{pmatrix}a & b \end{pmatrix}");
         assert_eq!(editor.cursor().index, 1);
