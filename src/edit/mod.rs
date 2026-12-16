@@ -18,7 +18,7 @@ pub mod lower;
 pub mod ops;
 pub mod tree;
 
-pub use crate::edit::cursor::{Cursor, Motion, Step};
+pub use crate::edit::cursor::{Cursor, Motion, Step, canonical};
 pub use crate::edit::geom::Caret;
 pub use crate::edit::lower::{Lowering, PLACEHOLDER, PLACEHOLDER_PAINT, UNKNOWN_PAINT};
 pub use crate::edit::ops::{Changed, Command, Selection};
@@ -205,7 +205,7 @@ impl Editor {
     /// `\command` is abandoned; landing inside a red unknown command reopens it.
     pub fn set_cursor(&mut self, cursor: Cursor) {
         self.abandon_pending();
-        self.cursor = cursor::clamp(&self.root, &cursor);
+        self.cursor = cursor::canonical(&self.root, &cursor::clamp(&self.root, &cursor));
         self.anchor = None;
         self.reopen_if_inside();
     }
@@ -216,7 +216,7 @@ impl Editor {
         if self.anchor.is_none() {
             self.anchor = Some(self.cursor.clone());
         }
-        self.cursor = cursor::clamp(&self.root, &cursor);
+        self.cursor = cursor::canonical(&self.root, &cursor::clamp(&self.root, &cursor));
         self.step_out_of_unknown(true);
     }
 

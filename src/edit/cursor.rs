@@ -1,6 +1,6 @@
 //! Where the caret is, and how it moves.
 
-use crate::edit::tree::{Item, Slot, SlotName};
+use crate::edit::tree::{Item, ItemKind, Slot, SlotName};
 
 /// One descent: into item `child` of the current slot, then into its `slot`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,12 +103,62 @@ pub fn clamp(root: &Slot, cursor: &Cursor) -> Cursor {
     Cursor::at(path, index)
 }
 
+/// Whether one end of a slot draws nothing between it and the position beside its item.
+///
+/// A group's braces, a base's start and a style switch are LaTeX structure, not ink: the caret
+/// just inside is drawn exactly where the caret just outside is.
+#[must_use]
+pub(crate) fn seamless(item: &Item, name: SlotName, end: bool) -> bool {
+    match (&item.kind, name) {
+        (ItemKind::Scripts { .. }, SlotName::Base) => !end,
+        (ItemKind::Group(_) | ItemKind::Class(..) | ItemKind::Style { .. }, SlotName::Body) => true,
+        _ => false,
+    }
+}
+
+/// The one cursor that stands for every cursor drawn where this one is.
+///
+/// A position at an end of a slot that draws nothing (a group's brace, the start of a base) is
+/// the position beside the item instead, so an
+/// arrow key never stops twice in one place and a click never lands inside structure the
+/// user cannot see. An empty slot keeps its position: its placeholder is there to be entered.
+/// The run after a style switch belongs to the switch, as it does when the formula is read back.
+#[must_use]
+pub fn canonical(root: &Slot, cursor: &Cursor) -> Cursor {
+    let mut cursor = cursor.clone();
+    while let Some((parent, step)) = cursor.parent() {
+        let Some(item) = item_at(root, parent, step.child) else {
+            break;
+        };
+        let Some(slot) = item.slot(step.slot) else {
+            break;
+        };
+        let end = cursor.index >= slot.len();
+        let at_edge = end || cursor.index == 0;
+        let switched = end && matches!(item.kind, ItemKind::Style { .. });
+        if slot.is_empty() || !at_edge || switched || !seamless(item, step.slot, end) {
+            break;
+        }
+        cursor = Cursor::at(parent.to_vec(), step.child + usize::from(end));
+    }
+    while let Some(before) = cursor.index.checked_sub(1) {
+        match item_at(root, &cursor.path, before) {
+            Some(Item {
+                kind: ItemKind::Style { body, .. },
+                ..
+            }) => cursor = enter(&cursor.path, before, SlotName::Body, body.len()),
+            _ => break,
+        }
+    }
+    cursor
+}
+
 /// The cursor one motion away, or `None` if it cannot move that way.
 #[must_use]
 pub fn moved(root: &Slot, cursor: &Cursor, motion: Motion) -> Option<Cursor> {
     let next = match motion {
-        Motion::Left => left(root, cursor),
-        Motion::Right => right(root, cursor),
+        Motion::Left => horizontal(root, cursor, false),
+        Motion::Right => horizontal(root, cursor, true),
         Motion::Up => vertical(root, cursor, true),
         Motion::Down => vertical(root, cursor, false),
         Motion::Home => Some(Cursor::at(cursor.path.clone(), 0)),
@@ -119,8 +169,31 @@ pub fn moved(root: &Slot, cursor: &Cursor, motion: Motion) -> Option<Cursor> {
         Motion::WordLeft => word(root, cursor, false),
         Motion::WordRight => word(root, cursor, true),
     }?;
+    let next = canonical(root, &next);
     (next != *cursor).then_some(next)
 }
+
+/// One step left or right, past every position drawn where the caret already is.
+fn horizontal(root: &Slot, cursor: &Cursor, forwards: bool) -> Option<Cursor> {
+    let from = canonical(root, cursor);
+    let mut at = cursor.clone();
+    // Each pass leaves one position behind for good; the bound is a backstop against a cycle.
+    for _ in 0..=MAX_SEAMLESS_RUN {
+        at = if forwards {
+            right(root, &at)?
+        } else {
+            left(root, &at)?
+        };
+        let seen = canonical(root, &at);
+        if seen != from {
+            return Some(seen);
+        }
+    }
+    None
+}
+
+/// More positions than can share one place: two per level of nesting.
+const MAX_SEAMLESS_RUN: usize = 4 * crate::edit::tree::MAX_DEPTH;
 
 fn right(root: &Slot, cursor: &Cursor) -> Option<Cursor> {
     let slot = resolve(root, &cursor.path)?;
@@ -240,11 +313,7 @@ fn word(root: &Slot, cursor: &Cursor, forwards: bool) -> Option<Cursor> {
         return Some(Cursor::at(cursor.path.clone(), index));
     }
     // Already against a composite: fall back to a single step.
-    if forwards {
-        right(root, cursor)
-    } else {
-        left(root, cursor)
-    }
+    horizontal(root, cursor, forwards)
 }
 
 /// Every position in the tree, in the order [`Motion::Right`] visits them.
@@ -309,6 +378,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Structure with no ink of its own adds no stop: every arrow key moves the caret.
+    #[test]
+    fn no_stop_is_spent_on_structure_that_draws_nothing() {
+        for (src, stops) in [
+            // Before, after the base, two in the exponent, after.
+            ("x^2", 5),
+            // A group is its contents: four gaps around three letters, not six.
+            ("a{bc}", 4),
+            (r"\displaystyle ab", 3),
+            (r"\mathrel{ab}c", 4),
+            // An empty group has a placeholder, which is a place to be.
+            ("a{}", 4),
+        ] {
+            let root = tree(src);
+            assert_eq!(positions(&root).len(), stops, "{src}");
+        }
+    }
+
+    #[test]
+    fn a_canonical_cursor_is_outside_what_draws_nothing() {
+        let root = tree("a{bc}x^2");
+        let group = |index| Cursor::at(vec![Step::new(1, SlotName::Body)], index);
+        assert_eq!(canonical(&root, &group(0)), Cursor::at(Vec::new(), 1));
+        assert_eq!(canonical(&root, &group(1)), group(1));
+        assert_eq!(canonical(&root, &group(2)), Cursor::at(Vec::new(), 2));
+        let base = |index| Cursor::at(vec![Step::new(2, SlotName::Base)], index);
+        assert_eq!(canonical(&root, &base(0)), Cursor::at(Vec::new(), 2));
+        // Between a base and its script is a place of its own.
+        assert_eq!(canonical(&root, &base(1)), base(1));
+        // The run after a style switch is inside it, as it is when read back.
+        let root = tree(r"\displaystyle ab");
+        assert_eq!(
+            canonical(&root, &Cursor::at(Vec::new(), 1)),
+            Cursor::at(vec![Step::new(0, SlotName::Body)], 2)
+        );
     }
 
     #[test]

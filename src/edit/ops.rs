@@ -332,8 +332,8 @@ impl Editor {
             ' ' => self.snapshotted(Editor::insert_space),
             '(' | '[' => self.snapshotted(|e| e.open_delimiter(ch)),
             '{' => self.snapshotted(Editor::open_group),
-            // Snapshots itself, and only if it types a character.
-            ')' | ']' | '}' => self.close_delimiter(ch),
+            ')' | ']' | '}' => self.snapshotted(|e| e.close_delimiter(ch)),
+            '\'' => self.snapshotted(Editor::insert_prime),
             _ => {
                 self.snapshot_typing();
                 let mut changed = self.insert_symbol(ch);
@@ -690,15 +690,85 @@ impl Editor {
         Changed::EDITED
     }
 
-    /// `^` or `_`: attach a script to whatever is before the caret.
+    /// `^` or `_`: attach a script to whatever is before the caret, or to the selection.
     fn open_script(&mut self, which: SlotName) -> Changed {
-        self.delete_selection();
+        if let Some(range) = self.selection() {
+            self.anchor = None;
+            self.cursor = Cursor::at(range.path.clone(), range.end);
+            // One selected item takes the script as it would with the caret after it.
+            if range.len() > 1 {
+                return self.script_run(&range, which);
+            }
+        }
         // `\int_0^1`: the `^` belongs to the integral, so step out of the limit first.
         if let Some((parent, step)) = self.cursor.parent() {
             if is_sibling_script(step.slot, which) {
                 self.cursor = Cursor::at(parent.to_vec(), step.child + 1);
             }
         }
+        self.attach_script(which)
+    }
+
+    /// `'`: a prime in the superscript of what is before the caret, as `f'` is read.
+    fn insert_prime(&mut self) -> Changed {
+        self.delete_selection();
+        let opened = self.attach_script(SlotName::Sup);
+        let prime = Item::new(
+            self.ids.fresh(),
+            ItemKind::Sym {
+                ch: '\u{2032}',
+                class: AtomClass::Ord,
+                alphabet: Alphabet::Auto,
+            },
+        );
+        match self.cursor.parent() {
+            Some((parent, step)) if opened.is_anything() && step.slot == SlotName::Sup => {
+                let after = Cursor::at(parent.to_vec(), step.child + 1);
+                self.insert_item(prime, false);
+                self.cursor = after;
+                Changed::EDITED
+            }
+            // No room for a script, or a big operator took it as a limit.
+            _ => opened,
+        }
+    }
+
+    /// Several selected items become the base of one script.
+    fn script_run(&mut self, range: &Selection, which: SlotName) -> Changed {
+        let Some(slot) = cursor::resolve(&self.root, &range.path) else {
+            return Changed::NOTHING;
+        };
+        let inside = slot.items.get(range.start..range.end.min(slot.len()));
+        let deepest = inside
+            .unwrap_or_default()
+            .iter()
+            .map(Item::depth)
+            .max()
+            .unwrap_or(0);
+        if range.path.len().saturating_add(1 + deepest) >= MAX_DEPTH {
+            return Changed::NOTHING;
+        }
+        let base_id = self.ids.fresh();
+        let script = Slot::empty(self.ids.fresh());
+        let item_id = self.ids.fresh();
+        let Some(slot) = cursor::resolve_mut(&mut self.root, &range.path) else {
+            return Changed::NOTHING;
+        };
+        let base = splice(slot, range.start, range.len(), Vec::new());
+        let kind = ItemKind::Scripts {
+            base: Slot::of(base_id, base),
+            sub: (which == SlotName::Sub).then(|| script.clone()),
+            sup: (which == SlotName::Sup).then_some(script),
+        };
+        splice(slot, range.start, 0, vec![Item::new(item_id, kind)]);
+        let mut path = range.path.clone();
+        path.push(Step::new(range.start, which));
+        self.cursor = Cursor::at(path, 0);
+        Changed::EDITED
+    }
+
+    /// Open the named script on the item before the caret, making it a base if it is not one.
+    fn attach_script(&mut self, which: SlotName) -> Changed {
         let Some(slot) = cursor::resolve(&self.root, &self.cursor.path) else {
             return Changed::NOTHING;
         };
@@ -760,23 +830,127 @@ impl Editor {
     }
 
     /// `(` or `[`: a stretchy pair with the caret inside it.
+    ///
+    /// A selection is wrapped. A loose closing bracket later in the slot is taken as the
+    /// partner, so a pair that Backspace opened can be bound again somewhere else.
     fn open_delimiter(&mut self, open: char) -> Changed {
-        self.delete_selection();
-        let close = match open {
-            '(' => ')',
-            '[' => ']',
-            other => other,
-        };
+        if let Some(range) = self.selection() {
+            self.anchor = None;
+            let wrapped = self.wrap(
+                &range.path,
+                range.start,
+                range.end,
+                open,
+                partner(open),
+                None,
+            );
+            if wrapped.is_anything() {
+                self.cursor = Cursor::at(range.path, range.start + 1);
+            }
+            return wrapped;
+        }
+        let path = self.cursor.path.clone();
+        let at = self.cursor.index;
+        if let Some((closer, close)) = self.loose_closer() {
+            let wrapped = self.wrap(&path, at, closer, open, close, Some(closer));
+            if wrapped.is_anything() {
+                self.cursor.path.push(Step::new(at, SlotName::Body));
+                self.cursor.index = 0;
+                return wrapped;
+            }
+        }
         let body = Slot::empty(self.ids.fresh());
         let item = Item::new(
             self.ids.fresh(),
             ItemKind::Delimited {
                 left: crate::Delim::Char(open),
                 body,
-                right: crate::Delim::Char(close),
+                right: crate::Delim::Char(partner(open)),
             },
         );
         self.insert_item(item, true)
+    }
+
+    /// The first closing bracket after the caret that no opening bracket in between claims.
+    fn loose_closer(&self) -> Option<(usize, char)> {
+        let slot = cursor::resolve(&self.root, &self.cursor.path)?;
+        let mut depth = 0usize;
+        for (index, item) in slot.items.iter().enumerate().skip(self.cursor.index) {
+            match bracket(item) {
+                Some((_, true)) => depth += 1,
+                Some((ch, false)) if depth == 0 => return Some((index, ch)),
+                Some((_, false)) => depth -= 1,
+                None => {}
+            }
+        }
+        None
+    }
+
+    /// The last opening bracket before the caret that no closing bracket in between claims.
+    fn loose_opener(&self) -> Option<(usize, char)> {
+        let slot = cursor::resolve(&self.root, &self.cursor.path)?;
+        let mut depth = 0usize;
+        let before = self.cursor.index.min(slot.len());
+        for (index, item) in slot.items.iter().enumerate().take(before).rev() {
+            match bracket(item) {
+                Some((_, false)) => depth += 1,
+                Some((ch, true)) if depth == 0 => return Some((index, ch)),
+                Some((_, true)) => depth -= 1,
+                None => {}
+            }
+        }
+        None
+    }
+
+    /// Items `start..end` of the slot at `path` become the body of a pair. `loose` is a
+    /// bracket character beside the run that the pair replaces, and whose id it keeps.
+    fn wrap(
+        &mut self,
+        path: &[Step],
+        start: usize,
+        end: usize,
+        open: char,
+        close: char,
+        loose: Option<usize>,
+    ) -> Changed {
+        let Some(slot) = cursor::resolve(&self.root, path) else {
+            return Changed::NOTHING;
+        };
+        let end = end.min(slot.len());
+        let Some(inside) = slot.items.get(start..end) else {
+            return Changed::NOTHING;
+        };
+        let deepest = inside.iter().map(Item::depth).max().unwrap_or(0);
+        if path.len().saturating_add(1 + deepest) >= MAX_DEPTH {
+            return Changed::NOTHING;
+        }
+        let kept = loose.and_then(|at| slot.items.get(at)).map(|item| item.id);
+        let body_id = self.ids.fresh();
+        let item_id = kept.unwrap_or_else(|| self.ids.fresh());
+        let Some(slot) = cursor::resolve_mut(&mut self.root, path) else {
+            return Changed::NOTHING;
+        };
+        // The loose bracket sits just outside the run, on either side of it.
+        let (from, to) = match loose {
+            Some(at) => (start.min(at), end.max(at + 1)),
+            None => (start, end),
+        };
+        let mut taken = splice(slot, from, to - from, Vec::new());
+        match loose {
+            Some(at) if at < start => drop(taken.remove(0)),
+            Some(_) => drop(taken.pop()),
+            None => {}
+        }
+        let item = Item::new(
+            item_id,
+            ItemKind::Delimited {
+                left: crate::Delim::Char(open),
+                body: Slot::of(body_id, taken),
+                right: crate::Delim::Char(close),
+            },
+        );
+        splice(slot, from, 0, vec![item]);
+        Changed::EDITED
     }
 
     fn open_group(&mut self) -> Changed {
@@ -786,21 +960,107 @@ impl Editor {
         self.insert_item(item, true)
     }
 
-    /// `)` or `]`: step out of the pair it closes.
+    /// `)`, `]` or `}`: close the pair the caret is in, here.
+    ///
+    /// Inside a bracket pair the closing bracket moves to the caret, and what was after the
+    /// caret is left outside. Otherwise a loose opening bracket earlier in the slot is bound.
+    /// With neither, the character is typed.
     fn close_delimiter(&mut self, close: char) -> Changed {
-        let inside = self.cursor.parent().is_some_and(|(parent, step)| {
-            step.slot == SlotName::Body
-                && match cursor::item_at(&self.root, parent, step.child).map(|item| &item.kind) {
-                    Some(ItemKind::Group(_)) => close == '}',
-                    Some(ItemKind::Delimited { right, .. }) => *right == crate::Delim::Char(close),
-                    _ => false,
+        let cut = self.delete_selection();
+        let mut changed = self.close_pair(close);
+        changed.tree |= cut;
+        changed.relayout |= cut;
+        changed
+    }
+
+    fn close_pair(&mut self, close: char) -> Changed {
+        // A loose opening bracket in this slot is nearer than any pair around the slot.
+        if close != '}' {
+            if let Some((opener, open)) = self.loose_opener() {
+                let path = self.cursor.path.clone();
+                let end = self.cursor.index;
+                let wrapped = self.wrap(&path, opener + 1, end, open, close, Some(opener));
+                if wrapped.is_anything() {
+                    self.cursor.index = opener + 1;
+                    return wrapped;
                 }
-        });
-        if inside {
-            return self.move_caret(Motion::Right, false);
+            }
         }
-        self.snapshot_typing();
-        self.insert_symbol(close)
+        let around = self.cursor.parent().and_then(|(parent, step)| {
+            let item = cursor::item_at(&self.root, parent, step.child)?;
+            (step.slot == SlotName::Body).then_some((&item.kind, parent.to_vec(), step.child))
+        });
+        match around {
+            Some((ItemKind::Group(_), parent, child)) if close == '}' => {
+                self.cursor = Cursor::at(parent, child + 1);
+                self.coalescing = false;
+                Changed::MOVED
+            }
+            Some((ItemKind::Delimited { right, .. }, parent, child))
+                if close != '}' && matches!(right, crate::Delim::Char(')' | ']')) =>
+            {
+                self.close_here(&parent, child, close)
+            }
+            _ => self.insert_symbol(close),
+        }
+    }
+
+    /// Put the closing bracket of the pair at `child` where the caret is, inside its body.
+    fn close_here(&mut self, parent: &[Step], child: usize, close: char) -> Changed {
+        let at = self.cursor.index;
+        let Some(slot) = cursor::resolve_mut(&mut self.root, parent) else {
+            return Changed::NOTHING;
+        };
+        let Some(ItemKind::Delimited { body, right, .. }) =
+            slot.items.get_mut(child).map(|item| &mut item.kind)
+        else {
+            return Changed::NOTHING;
+        };
+        let after = body.items.split_off(at.min(body.items.len()));
+        let closing = crate::Delim::Char(close);
+        let edited = !after.is_empty() || *right != closing;
+        *right = closing;
+        splice(slot, child + 1, 0, after);
+        self.cursor = Cursor::at(parent.to_vec(), child + 1);
+        self.coalescing = false;
+        if edited {
+            Changed::EDITED
+        } else {
+            Changed::MOVED
+        }
+    }
+
+    /// Remove one bracket of the pair at `child`; the other stays as a plain character.
+    ///
+    /// The caret is left where the removed bracket was.
+    fn drop_bracket(&mut self, parent: &[Step], child: usize, right_side: bool) -> Changed {
+        let Some(slot) = cursor::resolve_mut(&mut self.root, parent) else {
+            return Changed::NOTHING;
+        };
+        let Some(item) = slot.items.get(child) else {
+            return Changed::NOTHING;
+        };
+        let ItemKind::Delimited { left, body, right } = &item.kind else {
+            return Changed::NOTHING;
+        };
+        let (kept, opens) = if right_side {
+            (*left, true)
+        } else {
+            (*right, false)
+        };
+        // The survivor keeps the pair's id, so its glyph is the same glyph to a frontend.
+        let kept = loose_bracket(item.id, kept, opens);
+        let mut items = body.items.clone();
+        let landing = if right_side {
+            items.splice(0..0, kept);
+            child + items.len()
+        } else {
+            items.extend(kept);
+            child
+        };
+        splice(slot, child, 1, items);
+        self.cursor = Cursor::at(parent.to_vec(), landing);
+        Changed::EDITED
     }
 
     /// Backspace: enters a preceding construct; at a slot start, unwraps the enclosing one.
@@ -809,6 +1069,11 @@ impl Editor {
             return Changed::EDITED;
         }
         let Some(before) = self.cursor.index.checked_sub(1) else {
+            // A group's brace or a base's start is not there to be deleted: what is before it is.
+            if let Some(outside) = self.seamless_exit(false) {
+                self.cursor = outside;
+                return self.backspace();
+            }
             return self.dissolve_parent(false);
         };
         let Some(slot) = cursor::resolve(&self.root, &self.cursor.path) else {
@@ -817,6 +1082,11 @@ impl Editor {
         let Some(item) = slot.items.get(before) else {
             return Changed::NOTHING;
         };
+        // After a bracket pair, the closing bracket goes and the opening one is left loose.
+        if has_bracket(item, true) {
+            let path = self.cursor.path.clone();
+            return self.drop_bracket(&path, before, true);
+        }
         // An unknown `\command` goes back to being typed, one character shorter.
         if let Some(name) = unknown_name(item) {
             self.reopened = Some(name.to_owned());
@@ -832,8 +1102,15 @@ impl Editor {
         }
         if let Some(name) = item.slots_in_order().last().copied() {
             let len = item.slot(name).map_or(0, Slot::len);
+            let through = len > 0 && cursor::seamless(item, name, true);
             self.cursor.path.push(Step::new(before, name));
             self.cursor.index = len;
+            // Nothing is drawn at the end of a group, so entering it is not a step on its own.
+            if through {
+                let mut changed = self.backspace();
+                changed.cursor = true;
+                return changed;
+            }
             return Changed::MOVED;
         }
         let Some(slot) = cursor::resolve_mut(&mut self.root, &self.cursor.path) else {
@@ -854,6 +1131,10 @@ impl Editor {
             return Changed::NOTHING;
         };
         let Some(item) = slot.items.get(at) else {
+            if let Some(outside) = self.seamless_exit(true) {
+                self.cursor = outside;
+                return self.delete_forwards();
+            }
             return self.dissolve_parent(true);
         };
         if unknown_name(item).is_some() {
@@ -861,9 +1142,20 @@ impl Editor {
             self.cursor.index = 0;
             return self.reopen_inside(false);
         }
+        if has_bracket(item, false) {
+            let path = self.cursor.path.clone();
+            return self.drop_bracket(&path, at, false);
+        }
         if let Some(name) = item.slots_in_order().first().copied() {
+            let through = item.slot(name).is_some_and(|slot| !slot.is_empty())
+                && cursor::seamless(item, name, false);
             self.cursor.path.push(Step::new(at, name));
             self.cursor.index = 0;
+            if through {
+                let mut changed = self.delete_forwards();
+                changed.cursor = true;
+                return changed;
+            }
             return Changed::MOVED;
         }
         let Some(slot) = cursor::resolve_mut(&mut self.root, &self.cursor.path) else {
@@ -873,12 +1165,27 @@ impl Editor {
         Changed::EDITED
     }
 
+    /// The position outside the slot the caret is in, if this end of the slot draws nothing.
+    fn seamless_exit(&self, end: bool) -> Option<Cursor> {
+        let (parent, step) = self.cursor.parent()?;
+        let item = cursor::item_at(&self.root, parent, step.child)?;
+        let slot = item.slot(step.slot)?;
+        (!slot.is_empty() && cursor::seamless(item, step.slot, end))
+            .then(|| Cursor::at(parent.to_vec(), step.child + usize::from(end)))
+    }
+
     /// Take the enclosing construct apart from inside it.
     fn dissolve_parent(&mut self, forwards: bool) -> Changed {
         let Some((parent, step)) = self.cursor.parent() else {
             return Changed::NOTHING;
         };
         let parent = parent.to_vec();
+        // One bracket of a pair with something in it: the other is left loose, to bind again.
+        let filled = cursor::item_at(&self.root, &parent, step.child)
+            .is_some_and(|item| has_bracket(item, forwards));
+        if filled {
+            return self.drop_bracket(&parent, step.child, forwards);
+        }
         // Cells merge into each other rather than unwrapping the environment.
         if let SlotName::Cell { row, col } = step.slot {
             if forwards || col > 0 || row > 0 {
@@ -1114,6 +1421,56 @@ fn first_hole(item: &Item) -> Option<Vec<Step>> {
     None
 }
 
+/// The bracket that closes `open`.
+fn partner(open: char) -> char {
+    match open {
+        '(' => ')',
+        '[' => ']',
+        other => other,
+    }
+}
+
+/// A plain bracket character: which one, and whether it opens.
+fn bracket(item: &Item) -> Option<(char, bool)> {
+    match item.kind {
+        ItemKind::Sym { ch, .. } if matches!(ch, '(' | '[') => Some((ch, true)),
+        ItemKind::Sym { ch, .. } if matches!(ch, ')' | ']') => Some((ch, false)),
+        _ => None,
+    }
+}
+
+/// Whether an item is a pair with something in it and a drawn delimiter on the given side.
+fn has_bracket(item: &Item, right_side: bool) -> bool {
+    match &item.kind {
+        ItemKind::Delimited { left, body, right } => {
+            let side = if right_side { right } else { left };
+            !body.is_empty() && matches!(side, crate::Delim::Char(_))
+        }
+        _ => false,
+    }
+}
+
+/// One delimiter of a pair as a character on its own. `\left.` leaves nothing.
+fn loose_bracket(id: crate::edit::EditId, delim: crate::Delim, opens: bool) -> Option<Item> {
+    let crate::Delim::Char(ch) = delim else {
+        return None;
+    };
+    let class = match class_of_char(ch) {
+        // A delimiter the class table does not know is one by its place in the pair.
+        AtomClass::Ord if !ch.is_ascii() && opens => AtomClass::Open,
+        AtomClass::Ord if !ch.is_ascii() => AtomClass::Close,
+        class => class,
+    };
+    Some(Item::new(
+        id,
+        ItemKind::Sym {
+            ch,
+            class,
+            alphabet: Alphabet::Auto,
+        },
+    ))
+}
+
 /// One endpoint of a selection as a range in the common slot, widened to whole items.
 fn endpoint(cursor: &Cursor, common: usize) -> (usize, usize) {
     match cursor.path.get(common) {
@@ -1347,6 +1704,165 @@ mod tests {
         assert_eq!(typed("(x)").tex(), r"\left(x\right)");
         assert_eq!(typed("(x)y").tex(), r"\left(x\right)y");
         assert_eq!(typed("x)").tex(), "x)");
+    }
+
+    /// Type `text`, where `<` and `>` are the arrow keys, `!` Backspace and `#` Delete.
+    fn keyed(start: &str, keys: &str) -> Editor {
+        let mut editor = Editor::from_tex(start).expect("parses");
+        for ch in keys.chars() {
+            editor.apply(match ch {
+                '<' => Command::Move(Motion::Left),
+                '>' => Command::Move(Motion::Right),
+                '!' => Command::Backspace,
+                '#' => Command::Delete,
+                ch => Command::Insert(ch),
+            });
+        }
+        editor
+    }
+
+    #[test]
+    fn a_closing_bracket_closes_the_pair_where_the_caret_is() {
+        assert_eq!(keyed("", "(ab<)").tex(), r"\left(a\right)b");
+        assert_eq!(keyed("", "(ab<)c").tex(), r"\left(a\right)cb");
+        // The other closing bracket is as good: a half-open interval.
+        assert_eq!(keyed("", "(a,b]").tex(), r"\left(a,b\right]");
+        // At the end of the body nothing changes, so nothing is recorded.
+        let mut editor = keyed("", "(a");
+        let stepped = editor.apply(Command::Insert(')'));
+        assert!(!stepped.tree && stepped.cursor);
+        editor.apply(Command::Undo);
+        assert_eq!(
+            editor.tex(),
+            r"\left(\right)",
+            "undo took back more than the letter"
+        );
+    }
+
+    #[test]
+    fn backspace_after_a_pair_removes_only_the_closing_bracket() {
+        let mut editor = keyed("", "(a+b)!");
+        assert_eq!(editor.tex(), "(a+b");
+        assert_eq!(editor.cursor(), &Cursor::at(Vec::new(), 4));
+        // Typed again, it binds to the bracket that was left.
+        type_into(&mut editor, ")");
+        assert_eq!(editor.tex(), r"\left(a+b\right)");
+        // Typed further on, the pair takes in what is between.
+        assert_eq!(keyed("", "(a+b)!+c)").tex(), r"\left(a+b+c\right)");
+        // One undo puts the pair back.
+        let mut editor = keyed("", "(a+b)!");
+        editor.apply(Command::Undo);
+        assert_eq!(editor.tex(), r"\left(a+b\right)");
+    }
+
+    #[test]
+    fn backspace_at_the_start_of_a_pair_removes_only_the_opening_bracket() {
+        let home = |editor: &mut Editor| editor.apply(Command::Move(Motion::Home));
+        let mut editor = keyed("", "(a+b");
+        home(&mut editor);
+        editor.apply(Command::Backspace);
+        assert_eq!(editor.tex(), "a+b)");
+        assert_eq!(editor.cursor(), &Cursor::at(Vec::new(), 0));
+        // An opening bracket typed before the loose one binds to it, here two items on.
+        editor.apply(Command::Move(Motion::Right));
+        editor.apply(Command::Move(Motion::Right));
+        editor.apply(Command::Insert('('));
+        assert_eq!(editor.tex(), r"a+\left(b\right)");
+        assert_eq!(
+            editor.cursor().path.last().map(|s| s.slot),
+            Some(SlotName::Body)
+        );
+        // Delete is the mirror on both sides.
+        assert_eq!(keyed(r"\left(a\right)", "<#").tex(), "(a");
+        let mut editor = keyed(r"\left(a\right)", "");
+        editor.set_cursor(Cursor::at(Vec::new(), 0));
+        editor.apply(Command::Delete);
+        assert_eq!(editor.tex(), "a)");
+    }
+
+    #[test]
+    fn an_empty_pair_goes_whole() {
+        assert_eq!(keyed("", "(!").tex(), "");
+        assert_eq!(keyed("", "(a!!").tex(), "");
+    }
+
+    #[test]
+    fn a_loose_bracket_binds_before_the_pair_around_it() {
+        assert_eq!(
+            keyed("", "((a+b)!)").tex(),
+            r"\left(\left(a+b\right)\right)"
+        );
+        // A bracket that already has a partner is not taken.
+        assert_eq!(keyed("f(x)", "<<<<>(").tex(), r"f\left(\right)(x)");
+        assert_eq!(keyed("(x)", ")").tex(), "(x))");
+        // A pair read from LaTeX as plain characters is bound by typing its partner.
+        assert_eq!(keyed("f(x", ")").tex(), r"f\left(x\right)");
+    }
+
+    #[test]
+    fn a_delimiter_other_than_a_bracket_is_left_loose_too() {
+        assert_eq!(
+            keyed(r"\left\langle a\right\rangle", "!").tex(),
+            r"\langle a"
+        );
+        assert_eq!(keyed(r"\left|x\right|", "!").tex(), "|x");
+        // `\right.` draws nothing, so there is nothing to remove but the pair.
+        assert_eq!(keyed(r"\left.a\right|", "!").tex(), "a");
+    }
+
+    #[test]
+    fn a_bracket_wraps_the_selection() {
+        let mut editor = typed("abc");
+        editor.apply(Command::Extend(Motion::Left));
+        editor.apply(Command::Extend(Motion::Left));
+        editor.apply(Command::Insert('('));
+        assert_eq!(editor.tex(), r"a\left(bc\right)");
+        assert_eq!(editor.cursor(), &Cursor::at(Vec::new(), 2));
+    }
+
+    #[test]
+    fn a_script_takes_the_selection_as_its_base() {
+        let mut editor = typed("abc");
+        editor.apply(Command::Extend(Motion::Left));
+        editor.apply(Command::Extend(Motion::Left));
+        type_into(&mut editor, "^2");
+        assert_eq!(editor.tex(), "a{bc}^2");
+        let mut editor = typed("ab");
+        editor.apply(Command::Extend(Motion::Left));
+        type_into(&mut editor, "^2");
+        assert_eq!(editor.tex(), "ab^2");
+    }
+
+    #[test]
+    fn an_apostrophe_is_a_prime_in_the_superscript() {
+        for (keys, tex) in [
+            ("f'", r"f^{\prime}"),
+            ("f''", r"f^{\prime\prime}"),
+            ("f'^2", r"f^{\prime2}"),
+            ("f'(x)", r"f^{\prime}\left(x\right)"),
+            ("x_i'", r"x_{i^{\prime}}"),
+        ] {
+            let editor = typed(keys);
+            assert_eq!(editor.tex(), tex, "{keys:?}");
+            // What is typed is what the same LaTeX reads back as.
+            let back = Editor::from_tex(&editor.tex()).expect("parses");
+            assert_eq!(back.root().len(), editor.root().len(), "{keys:?}");
+        }
+    }
+
+    /// The start of a base and the braces of a group draw nothing: the caret does not stop
+    /// there, and an edit beside them is an edit outside them.
+    #[test]
+    fn structure_that_draws_nothing_does_not_take_an_edit() {
+        // Left over the exponent and the base, then a letter: before the base, not in it.
+        assert_eq!(keyed("x^2", "<<<<y").tex(), "yx^2");
+        assert_eq!(keyed("ax^2", "<<<<!").tex(), "x^2");
+        assert_eq!(keyed("a{bc}d", "<!").tex(), "a{b}d");
+        assert_eq!(keyed("a{bc}d", "<<<!").tex(), "{bc}d");
+        assert_eq!(keyed("a{bc}d", "<<<<#").tex(), "{bc}d");
+        assert_eq!(keyed("a{bc}d", "<<<#").tex(), "a{c}d");
+        // A group being typed is still typed into, and `}` still leaves it.
+        assert_eq!(typed("{ab}c").tex(), "{ab}c");
     }
 
     #[test]

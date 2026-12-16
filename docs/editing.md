@@ -44,6 +44,18 @@ A `Cursor` is a path of named steps (`Num`, `Sup`, `Cell { row, col }`) and an
 index, so navigation needs no font or layout pass. Walking right from the start
 visits every position exactly once.
 
+Some positions are drawn in the same place: just inside a group's brace and
+just outside it, the start of a script's base and the position before the
+item, the two sides of a style switch. `edit::canonical` maps each of them to
+one cursor, outside the structure. Arrow keys, `set_cursor` and `cursor_at`
+give canonical cursors only, so no keystroke is spent on LaTeX structure that
+draws nothing, and Backspace there removes what is visibly before the caret. An
+empty slot keeps its own position, because its placeholder is drawn.
+
+`cursor_at` puts a click on a construct's own box (beside a short numerator,
+under a superscript) in the nearest slot that is level with the click. An edge
+of the construct wins only when it is nearer than every slot.
+
 Nesting stops at `edit::tree::MAX_DEPTH`, because the parser has a depth limit
 too: a deeper tree would write `tex()` that cannot be read back.
 
@@ -54,7 +66,12 @@ The keystrokes follow MathQuill.
 | key | effect |
 | --- | --- |
 | `/` | Takes the operand before it: `x+y/` is `x+\frac{y}{}`, `f(x)/` is `\frac{f(x)}{}` |
-| `^` `_` | Attach to what is before them. On a big operator they fill a limit |
+| `^` `_` | Attach to what is before them, or to the selection. On a big operator they fill a limit |
+| `'` | A prime in the superscript of what is before it, as `f'` is read |
+| `(` `[` | Opens a pair with the caret inside. Wraps the selection. Binds to a loose `)` or `]` later in the slot |
+| `)` `]` | Closes the pair at the caret: what is after the caret is left outside. Binds to a loose `(` or `[` earlier in the slot. Otherwise a character |
+| Backspace after a pair | Removes the closing delimiter. The opening one stays as a plain character, so the pair can be bound again |
+| Backspace at the start of a pair | Removes the opening delimiter and keeps the closing one. An empty pair goes whole |
 | Backspace after a fraction | Enters it |
 | Backspace at the start of a fraction | Unwraps it and keeps the parts |
 | `&` in an environment | Adds a cell. Elsewhere it is a literal ampersand |

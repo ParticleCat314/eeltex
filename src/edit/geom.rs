@@ -4,7 +4,7 @@ use crate::attrs::{Node, NodeId};
 use crate::edit::Editor;
 use crate::edit::cursor::{self, Cursor, Step};
 use crate::edit::ops::Selection;
-use crate::edit::tree::{EditId, Item, Slot};
+use crate::edit::tree::{EditId, Item, Slot, SlotName};
 use crate::scene::{Rule, Scene};
 
 /// Where to draw the caret, in scene space: pixels, y down, origin on the baseline at the left edge.
@@ -159,6 +159,11 @@ impl Editor {
         if !self.ids_in_spans() {
             return None;
         }
+        self.raw_cursor_at(scene, x, y)
+            .map(|cursor| cursor::canonical(&self.root, &cursor))
+    }
+
+    fn raw_cursor_at(&self, scene: &Scene, x: f32, y: f32) -> Option<Cursor> {
         let table = anchors(&self.root);
         let index = node_index(scene);
         let Some(hit) = scene.hit(x, y) else {
@@ -176,10 +181,23 @@ impl Editor {
                 continue;
             };
             return Some(match anchor.child {
-                // An item: before or after it, by which half was clicked.
                 Some(child) => {
-                    let after = scene.node(node).is_some_and(|n| x > n.x + n.width * 0.5);
-                    Cursor::at(anchor.path.clone(), child + usize::from(after))
+                    let item = cursor::item_at(&self.root, &anchor.path, child)?;
+                    let boxed = scene.node(node)?;
+                    match slot_beside(scene, &index, item, boxed, x, y) {
+                        // Part of the item that belongs to no slot, but beside one: a click
+                        // past the end of a short numerator means the end of the numerator.
+                        Some((name, slot)) => {
+                            let mut path = anchor.path.clone();
+                            path.push(Step::new(child, name));
+                            Cursor::at(path, nearest_gap(scene, &index, slot, x))
+                        }
+                        // Before or after the item, by which half was clicked.
+                        None => {
+                            let after = x > boxed.x + boxed.width * 0.5;
+                            Cursor::at(anchor.path.clone(), child + usize::from(after))
+                        }
+                    }
                 }
                 None => {
                     let slot = cursor::resolve(&self.root, &anchor.path)?;
@@ -313,6 +331,45 @@ fn caret_x(
         }
     }
     scene.node(slot_node).map(|n| n.x)
+}
+
+/// The slot of `item` that a click on the item's own box, outside every slot, is meant for.
+///
+/// A slot on a line of its own (a numerator, a script, a cell) answers only for clicks level
+/// with it. A slot on the item's line (a base, a radicand, a bracketed body) answers at any
+/// height. `None` if an edge of the item is nearer than every slot.
+fn slot_beside<'a>(
+    scene: &Scene,
+    index: &[(EditId, NodeId)],
+    item: &'a Item,
+    boxed: &Node,
+    x: f32,
+    y: f32,
+) -> Option<(SlotName, &'a Slot)> {
+    let edge = (x - boxed.x).abs().min((x - boxed.x - boxed.width).abs());
+    let mut best: Option<(f32, bool, SlotName, &Slot)> = None;
+    for name in item.slots_in_order() {
+        let Some(slot) = item.slot(name) else {
+            continue;
+        };
+        let Some(node) = look_up(index, slot.id).and_then(|id| scene.node(id)) else {
+            continue;
+        };
+        let level = y >= node.y && y <= node.y + node.height;
+        if name.breaks_baseline() && !level {
+            continue;
+        }
+        let away = (node.x - x).max(x - node.x - node.width).max(0.0);
+        // Of two slots as near, the one the click is level with on its own line.
+        let own_line = name.breaks_baseline();
+        let nearer = best
+            .is_none_or(|(least, other, ..)| away < least || (away <= least && own_line && !other));
+        if nearer {
+            best = Some((away, own_line, name, slot));
+        }
+    }
+    best.filter(|(away, ..)| *away <= edge)
+        .map(|(_, _, name, slot)| (name, slot))
 }
 
 /// Which gap between a slot's items a click at `x` is nearest.
@@ -636,6 +693,96 @@ mod tests {
                 cursor::resolve(editor.root(), &found.path).is_some(),
                 "clicking at {cursor:?} gave {found:?}, which does not resolve"
             );
+        }
+    }
+
+    /// Clicking where a caret is drawn puts the caret there, whichever slot it is in.
+    #[test]
+    fn a_click_on_a_caret_lands_in_its_slot() {
+        for source in [
+            r"\frac{a}{bcd}+x",
+            r"\frac{abc}{d}",
+            r"\sum_{n=1}^{k} n",
+            r"a\left(b\right)c",
+            r"x_i+y",
+        ] {
+            let editor = Editor::from_tex(source).expect("parses");
+            let scene = laid_out(&editor);
+            for cursor in cursor::positions(editor.root()) {
+                // A position in the outermost slot shares its place with the end of a slot.
+                let Some(step) = cursor.path.last() else {
+                    continue;
+                };
+                let mut at = editor.clone();
+                at.set_cursor(cursor.clone());
+                let caret = at.caret(&scene).expect("a caret");
+                // A hair towards the slot's own ink, so the point is inside the item.
+                let nudge = if cursor.index == 0 { 0.5 } else { -0.5 };
+                let found = editor
+                    .cursor_at(&scene, caret.x + nudge, caret.y + caret.height * 0.5)
+                    .expect("a cursor");
+                assert_eq!(
+                    found.path.last().map(|s| s.slot),
+                    Some(step.slot),
+                    "{source}: a click on the caret at {cursor:?} landed at {found:?}"
+                );
+                assert_eq!(found.index, cursor.index, "{source}: {cursor:?}");
+            }
+        }
+    }
+
+    /// The numerator is narrower than the fraction; beside it is still the numerator.
+    #[test]
+    fn a_click_beside_a_short_numerator_is_in_the_numerator() {
+        let editor = Editor::from_tex(r"\frac{a}{bcdef}").expect("parses");
+        let scene = laid_out(&editor);
+        let item = editor.root().items.first().expect("the fraction");
+        let num = item.slot(SlotName::Num).expect("a numerator");
+        let boxed = scene
+            .node(editor.node_of(&scene, num.id).expect("a node"))
+            .expect("a box");
+        let level = boxed.y + boxed.height * 0.5;
+        let after = editor
+            .cursor_at(&scene, boxed.x + boxed.width + 4.0, level)
+            .expect("a cursor");
+        assert_eq!(after, Cursor::at(vec![Step::new(0, SlotName::Num)], 1));
+        let before = editor
+            .cursor_at(&scene, boxed.x - 4.0, level)
+            .expect("a cursor");
+        assert_eq!(before, Cursor::at(vec![Step::new(0, SlotName::Num)], 0));
+        // At the fraction's edge it is the fraction that is meant.
+        let edge = editor
+            .cursor_at(&scene, scene.width - 1.0, level)
+            .expect("a cursor");
+        assert_eq!(edge, Cursor::at(Vec::new(), 1));
+    }
+
+    /// A click on a scripted letter is beside the letter, not inside an invisible base.
+    #[test]
+    fn a_click_never_lands_where_nothing_is_drawn() {
+        let editor = Editor::from_tex("x^2").expect("parses");
+        let scene = laid_out(&editor);
+        let x = scene.glyphs.first().expect("the x");
+        let found = editor.cursor_at(&scene, 1.0, x.y - 4.0).expect("a cursor");
+        assert_eq!(found, Cursor::at(Vec::new(), 0));
+        for source in ["x^2+y", "a{bc}d", r"\frac{a^2}{b}"] {
+            let editor = Editor::from_tex(source).expect("parses");
+            let scene = laid_out(&editor);
+            let mut px = -2.0;
+            while px < scene.width + 2.0 {
+                let mut py = -scene.ascent;
+                while py < scene.descent {
+                    if let Some(found) = editor.cursor_at(&scene, px, py) {
+                        assert_eq!(
+                            cursor::canonical(editor.root(), &found),
+                            found,
+                            "{source}: ({px}, {py})"
+                        );
+                    }
+                    py += 3.0;
+                }
+                px += 1.5;
+            }
         }
     }
 
